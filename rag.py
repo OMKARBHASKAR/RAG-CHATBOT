@@ -1,95 +1,134 @@
 import os
-from langchain_community.document_loaders import PyPDFLoader
+import logging
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_community.vectorstores import Chroma
 from langchain_classic.memory import ConversationBufferWindowMemory
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 CHROMA_DIR = "chroma_db"
+
 
 class RAGEngine:
     def __init__(self):
-        self.embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-        self.llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        api_key = os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            raise ValueError("GOOGLE_API_KEY not found in environment variables.")
+
+        # Free local embeddings — no API cost, no quota issues
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2"
+        )
+
+        # Gemini 2.5 Flash for LLM responses
+        self.llm = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash",
+            temperature=0,
+            google_api_key=api_key
+        )
 
         self.memory = ConversationBufferWindowMemory(
             k=5,
             return_messages=True
         )
 
-        # Load existing DB if exists
         self.vectorstore = Chroma(
             persist_directory=CHROMA_DIR,
             embedding_function=self.embeddings
         )
 
-    def process_pdfs(self, file_paths):
+        logger.info("RAGEngine initialized successfully.")
+
+    def process_pdfs(self, file_paths: list[str]) -> int:
         documents = []
 
         for path in file_paths:
-            loader = PyPDFLoader(path)
-            docs = loader.load()
+            try:
+                loader = PyMuPDFLoader(path)
+                docs = loader.load()
+                for d in docs:
+                    d.metadata["source"] = os.path.basename(path)
+                documents.extend(docs)
+                logger.info(f"Loaded {len(docs)} pages from {path}")
+            except Exception as e:
+                logger.error(f"Failed to load {path}: {e}")
+                raise RuntimeError(f"Failed to process PDF '{os.path.basename(path)}': {e}")
 
-            # Add source metadata (important for multi-file)
-            for d in docs:
-                d.metadata["source"] = os.path.basename(path)
-
-            documents.extend(docs)
+        if not documents:
+            raise ValueError("No documents were loaded from the provided PDFs.")
 
         splitter = RecursiveCharacterTextSplitter(
-            chunk_size=700,
-            chunk_overlap=100
+            chunk_size=1000,
+            chunk_overlap=200
         )
-
         split_docs = splitter.split_documents(documents)
+        logger.info(f"Split into {len(split_docs)} chunks.")
 
-        # Add to Chroma (persistent automatically)
         self.vectorstore.add_documents(split_docs)
+        logger.info("Documents added to ChromaDB.")
 
         return len(split_docs)
 
-    def ask(self, query):
-        retriever = self.vectorstore.as_retriever(search_kwargs={"k": 4})
+    def ask(self, query: str) -> dict:
+        try:
+            # Increase k to 10 so the AI gets more context chunks to find the answer
+            retriever = self.vectorstore.as_retriever(search_kwargs={"k": 10})
+            docs = retriever.invoke(query)
 
-        docs = retriever.invoke(query)
+            if not docs:
+                return {
+                    "answer": "No relevant documents found. Please upload relevant PDFs first.",
+                    "sources": []
+                }
 
-        context = "\n\n".join([d.page_content for d in docs])
+            context = "\n\n".join([d.page_content for d in docs])
+            logger.info(f"\n--- RETRIEVED CONTEXT START ---\n{context}\n--- RETRIEVED CONTEXT END ---\n")
+            
+            history = "\n".join([m.content for m in self.memory.chat_memory.messages])
 
-        history = "\n".join([m.content for m in self.memory.chat_memory.messages])
+            prompt = f"""You are a helpful AI assistant answering questions based strictly on the provided context.
 
-        prompt = f"""
-You are a strict document assistant.
-
-RULES:
-- Answer ONLY from the given context
-- If not found, say: "I don't know"
-- Do NOT guess or hallucinate
+Context documents:
+{context}
 
 Chat History:
 {history}
 
-Context:
-{context}
-
 Question:
 {query}
 
-Answer:
-"""
+Instructions:
+1. Answer the Question based ONLY on the Context documents provided above.
+2. If the Context contains information related to the question, try to form a helpful answer.
+3. If the answer is truly not contained in the Context at all, say: "I don't know based on the provided documents."
 
-        response = self.llm.invoke(prompt)
+Answer:"""
 
-        self.memory.save_context(
-            {"input": query},
-            {"output": response.content}
-        )
+            response = self.llm.invoke(prompt)
 
-        sources = list(set([
-            f"{d.metadata.get('source')} (p.{d.metadata.get('page',0)+1})"
-            for d in docs
-        ]))
+            self.memory.save_context(
+                {"input": query},
+                {"output": response.content}
+            )
 
-        return {
-            "answer": response.content,
-            "sources": sources
-        }
+            sources = list(set([
+                f"{d.metadata.get('source', 'Unknown')} (p.{d.metadata.get('page', 0) + 1})"
+                for d in docs
+            ]))
+
+            return {
+                "answer": response.content,
+                "sources": sources
+            }
+
+        except Exception as e:
+            logger.error(f"Error during ask: {e}")
+            raise RuntimeError(f"Failed to generate answer: {e}")
