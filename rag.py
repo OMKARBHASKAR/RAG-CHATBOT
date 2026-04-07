@@ -6,8 +6,7 @@ load_dotenv()
 
 from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import Chroma
 from langchain_classic.memory import ConversationBufferWindowMemory
 
@@ -23,9 +22,10 @@ class RAGEngine:
         if not api_key:
             raise ValueError("GOOGLE_API_KEY not found in environment variables.")
 
-        # Free local embeddings — no API cost, no quota issues
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
+        # Google Cloud embeddings — tiny deployment size, high performance
+        self.embeddings = GoogleGenerativeAIEmbeddings(
+            model="models/text-embedding-004",
+            google_api_key=api_key
         )
 
         # Gemini 2.5 Flash for LLM responses
